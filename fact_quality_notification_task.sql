@@ -3,19 +3,83 @@
 -- MAGIC # fact_quality_notification_task
 -- MAGIC **Tasks on quality notifications**
 -- MAGIC
--- MAGIC | | |
+-- MAGIC | Design item | Detail |
 -- MAGIC |---|---|
--- MAGIC | Type | Fact |
+-- MAGIC | Name | `fact_quality_notification_task`: Tasks on quality notifications |
+-- MAGIC | Object type | Fact: Transaction fact (task) |
 -- MAGIC | Grain | One row per notification task (notification_id + task_line_no) |
--- MAGIC | Match key | task_primary_key + src_client |
--- MAGIC | Surrogate key | none |
--- MAGIC | Hash key | `row_hash` = SHA-256 of 22 columns; a row is updated only when the hash changes |
--- MAGIC | Silver sources | quality_notification_task, cause_catalog_lookup, fact_quality_notification (parent notification type and plant) |
--- MAGIC | Columns still NULL (rule to confirm) | notification_type_code, material_plant_code, notification_completion_date, task_long_text_indicator, created_date, task_count |
+-- MAGIC | Surrogate key | none. The fact row is identified by its primary key `task_primary_key` + `src_client`. Dimension keys are looked up at load time; -1 = Unknown, -2 = Not applicable |
+-- MAGIC | Business (merge) key | `task_primary_key` + `src_client` |
+-- MAGIC | Readable primary key | task_primary_key = notification_id:task_line_no + src_client (MANDT) |
+-- MAGIC | Hash key | `row_hash` = SHA-256 over 22 attribute columns (each NULL written as '~', joined with '\|\|'). The MERGE compares it with the stored hash: different = changed row |
+-- MAGIC | Source tables (Silver) | `quality_notification_task` (QMSM): Base table: one row per task<br>`cause_catalog_lookup` (QPCT): English task code text (language E)<br>`fact_quality_notification (parent notification type and plant)` (gold table): Gold table the fact also reads |
+-- MAGIC | Dimension keys (foreign keys) | none |
+-- MAGIC | Degenerate dimensions | `notification_id`, `task_line_no`: document numbers kept on the fact, no dimension table |
+-- MAGIC | Measures | 0 numeric measure columns (quantities and values) |
+-- MAGIC | History | SCD does not apply to a fact. Row is updated in place when its hash changes (Type 1 behaviour); late dimension changes are handled by the dimension (point-in-time key lookup). |
+-- MAGIC | CDC (change data capture) | Watermark CDC with overlap, then hash-diff. `load_mode = incremental`: only Silver rows with `dwh_update_date >= MAX(dw_update_timestamp) - overlap_days` (default 3 days, catches late changes) are read; `full`: all current Silver rows. The MERGE compares `row_hash`: different = update, key missing = insert, same = no action. In a full run a key that left Silver is soft-deleted (`is_deleted = true`); an incremental run never deletes. |
+-- MAGIC | Data modelling concepts | Transaction fact (task); atomic (lowest) grain; additive measures; dimension surrogate keys looked up at load time (-1 = Unknown, late-arriving dimension rows are fixed on the next run); role-playing date keys on `dim_date`; degenerate dimensions (document numbers kept on the fact); conformed dimensions shared with the other facts; `is_*` flag columns as factless indicators; idempotent MERGE on the primary key; hash key `row_hash`. |
+-- MAGIC | KPIs fed | 11 Quality issue closure rate (supporting)<br>12 Average response time (supporting) |
+-- MAGIC | Columns still NULL (rule to confirm) | notification_type_code, material_plant_code, notification_completion_date, task_long_text_indicator, created_date |
+-- MAGIC | Fact behaviour | One row per task of a quality notification. |
 -- MAGIC
--- MAGIC **What running this notebook does:** (1) creates the gold schema and this table if they do not exist, (2) (3) builds the rows from Silver (with the row hash) into a staging table in `<gold>_stage`, (4) MERGEs: matched with a different hash = UPDATE, not matched = INSERT, missing in source = soft delete, (5) shows checks.
+-- MAGIC **What running this notebook does**
+-- MAGIC
+-- MAGIC 1. creates the gold schema and the target table if they do not exist
+-- MAGIC 2. reads Silver and the dimensions (key lookup, -1 when a key is not found: late-arriving dimension rows are fixed on the next run)
+-- MAGIC 3. builds the rows from Silver (with the row hash) inside the MERGE source query
+-- MAGIC 4. stops if the Silver source table is empty (so an empty extract can never flag the whole table as deleted)
+-- MAGIC 5. runs the MERGE (rules below)
+-- MAGIC 6. shows the checks
+-- MAGIC
+-- MAGIC **MERGE rules**
+-- MAGIC
+-- MAGIC | Case | Condition | Action |
+-- MAGIC |---|---|---|
+-- MAGIC | MATCHED, changed | key found and `row_hash` differs, or the row was soft-deleted | Update the row; `dw_insert_timestamp` never changes, `dw_update_timestamp` and `dw_batch_id` are set |
+-- MAGIC | MATCHED, unchanged | key found and nothing differs | No action |
+-- MAGIC | NOT MATCHED | key not in the table | Insert the row |
+-- MAGIC | NOT MATCHED BY SOURCE | row in the table, not in Silver | Soft delete: `is_deleted = true`, only in a full run (`load_mode = full`); never a physical delete |
 -- MAGIC
 -- MAGIC Parameters: `catalog`, `silver_schema`, `gold_schema`, `load_mode` (full | incremental), `overlap_days`, `client`, `run_id`, `date_from`, `date_to`.
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## Column dictionary
+-- MAGIC
+-- MAGIC One row per column of the table: type, role, where it comes from (Silver table and SAP field) and the rule. Audit columns are listed at the end.
+-- MAGIC
+-- MAGIC | Column | Type | Role | Source (Silver table / SAP field) | Rule / meaning |
+-- MAGIC |---|---|---|---|---|
+-- MAGIC | `notification_id` | STRING | Keys | quality_notification_task / QMNUM | Notification number. notification_id |
+-- MAGIC | `task_line_no` | STRING | Keys | quality_notification_task / MANUM | Task item number. task_line_no |
+-- MAGIC | `task_primary_key` | STRING | Keys | gold | Derived in gold: task primary key. Business key concatenation |
+-- MAGIC | `notification_type_code` | STRING | Codes and text | fact_quality_notification (gold) / QMART | Notification type. Carried over from parent notification |
+-- MAGIC | `material_plant_code` | STRING | Codes and text | fact_quality_notification (gold) / MATNR + WERKS | Material and plant. Carried over from parent notification |
+-- MAGIC | `notification_completion_date` | TIMESTAMP | Dates | quality_notification_task / QMDAB | Notification completion date. notification_completion_date |
+-- MAGIC | `task_catalog_type_code` | STRING | Codes and text | quality_notification_task / MNKAT | Task catalog type. task_catalog_type_code |
+-- MAGIC | `task_code_group` | STRING | Codes and text | quality_notification_task / MNGRP | Task code group. task_code_group |
+-- MAGIC | `task_code` | STRING | Codes and text | quality_notification_task / MNCOD | Task code. task_code |
+-- MAGIC | `task_code_text` | STRING | Codes and text | cause_catalog_lookup / QPCT-KURZTEXT | Task code text. Catalog text for task_code (QPCT) |
+-- MAGIC | `task_text` | STRING | Codes and text | quality_notification_task / MATXT | Task text. task_text |
+-- MAGIC | `task_long_text_indicator` | STRING | Codes and text | quality_notification_task / LTXA1 | Long text indicator. task_long_text_indicator |
+-- MAGIC | `object_number` | STRING | Codes and text | quality_notification_task / OBJNR | Object number. object_number |
+-- MAGIC | `created_by` | STRING | Codes and text | quality_notification_task / ERNAM | Created by. created_by |
+-- MAGIC | `created_date` | DATE | Dates | quality_notification_task / QMDAT / ERDAT | Created date. created_date |
+-- MAGIC | `changed_by` | STRING | Codes and text | quality_notification_task / AENAM | Changed by. changed_by |
+-- MAGIC | `changed_date` | DATE | Dates | quality_notification_task / AEDAT | Changed date. changed_date |
+-- MAGIC | `planned_start_date` | DATE | Dates | quality_notification_task / PSTUR | Planned start. planned_start_date |
+-- MAGIC | `planned_finish_date` | DATE | Dates | quality_notification_task / PETUR | Planned finish. planned_finish_date |
+-- MAGIC | `completed_by` | STRING | Codes and text | quality_notification_task / ERLNAM | Completed by. completed_by |
+-- MAGIC | `completed_date` | DATE | Dates | quality_notification_task / ERLDAT | Completed date. completed_date |
+-- MAGIC | `person_responsible` | STRING | Codes and text | quality_notification_task / PARNR | Person responsible. person_responsible |
+-- MAGIC | `task_count` | INT | Measures and counts | calculated in gold | 1 per task |
+-- MAGIC | `row_hash` | STRING | Hash key | calculated | SHA-256 of the attribute columns, used to detect a change |
+-- MAGIC | `src_system`, `src_client` | STRING | Audit | constant 'SAP' / widget `client` | Source system and SAP client (MANDT) |
+-- MAGIC | `dw_insert_timestamp` | TIMESTAMP | Audit | load time | When the row was first loaded; never changes |
+-- MAGIC | `dw_update_timestamp`, `dw_batch_id` | TIMESTAMP, STRING | Audit | load time / widget `run_id` | Last change of the row and the batch that did it |
+-- MAGIC | `is_deleted` | BOOLEAN | Audit | soft delete | true when the source row is gone (never physically deleted) |
 
 -- COMMAND ----------
 
@@ -75,53 +139,20 @@ CREATE TABLE IF NOT EXISTS IDENTIFIER(:catalog || '.' || :gold_schema || '.fact_
 
 -- COMMAND ----------
 
-CREATE SCHEMA IF NOT EXISTS IDENTIFIER(:catalog || '.' || :gold_schema || '_stage')
+-- Safety stop: never merge when Silver is empty (it would flag the whole table as deleted)
+SELECT assert_true((SELECT COUNT(*) FROM IDENTIFIER(:catalog || '.' || :silver_schema || '.quality_notification_task')) > 0, 'Silver source quality_notification_task for fact_quality_notification_task is empty - load stopped') AS source_not_empty
 
 -- COMMAND ----------
 
--- Staging table: holds the rows built from Silver for this run (you can query it to see exactly what will be merged)
-CREATE TABLE IF NOT EXISTS IDENTIFIER(:catalog || '.' || :gold_schema || '_stage.fact_quality_notification_task') (
-  notification_id STRING,
-  task_line_no STRING,
-  task_primary_key STRING,
-  notification_type_code STRING,
-  material_plant_code STRING,
-  notification_completion_date TIMESTAMP,
-  task_catalog_type_code STRING,
-  task_code_group STRING,
-  task_code STRING,
-  task_code_text STRING,
-  task_text STRING,
-  task_long_text_indicator STRING,
-  object_number STRING,
-  created_by STRING,
-  created_date DATE,
-  changed_by STRING,
-  changed_date DATE,
-  planned_start_date DATE,
-  planned_finish_date DATE,
-  completed_by STRING,
-  completed_date DATE,
-  person_responsible STRING,
-  task_count INT,
-  row_hash STRING,
-  src_system STRING,
-  dw_insert_timestamp TIMESTAMP,
-  dw_update_timestamp TIMESTAMP,
-  dw_batch_id STRING,
-  src_client STRING,
-  is_deleted BOOLEAN
-) USING DELTA
-
--- COMMAND ----------
-
-INSERT OVERWRITE IDENTIFIER(:catalog || '.' || :gold_schema || '_stage.fact_quality_notification_task')
+MERGE INTO IDENTIFIER(:catalog || '.' || :gold_schema || '.fact_quality_notification_task') AS tgt
+USING (
+/* source:begin */
 SELECT notification_id, task_line_no, task_primary_key, notification_type_code, material_plant_code, notification_completion_date, task_catalog_type_code, task_code_group, task_code, task_code_text, task_text, task_long_text_indicator, object_number, created_by, created_date, changed_by, changed_date, planned_start_date, planned_finish_date, completed_by, completed_date, person_responsible, task_count, row_hash, src_system, dw_insert_timestamp, dw_update_timestamp, dw_batch_id, src_client, is_deleted
 FROM (
 WITH stg AS (
 -- fact_quality_notification_task: One row per notification task (notification_id + task_line_no)
--- Generated draft from the KPI-to-Gold explorer. Columns marked TODO need a business rule (see config/gold_config.json).
--- TODO columns (emitted as NULL until the rule is confirmed): notification_type_code, material_plant_code, notification_completion_date, task_long_text_indicator, created_date, task_count
+-- Columns marked TODO are emitted as NULL until the business rule is confirmed (listed in the header cell).
+-- TODO columns (emitted as NULL until the rule is confirmed): notification_type_code, material_plant_code, notification_completion_date, task_long_text_indicator, created_date
 WITH base AS (
   SELECT
     b.notification_number AS notification_id,
@@ -151,7 +182,7 @@ SELECT base.*,
   NULL AS notification_completion_date,
   NULL AS task_long_text_indicator,
   NULL AS created_date,
-  NULL AS task_count
+  1 AS task_count
 FROM base
 ),
 dedup AS (
@@ -196,17 +227,10 @@ SELECT final.*,
   false AS is_deleted
 FROM final
 ) x
-
--- COMMAND ----------
-
--- Safety stop: never merge an empty source (it would flag the whole table as deleted)
-SELECT assert_true((SELECT COUNT(*) FROM IDENTIFIER(:catalog || '.' || :gold_schema || '_stage.fact_quality_notification_task')) > 0, 'Source for fact_quality_notification_task is empty - load stopped') AS source_not_empty
-
--- COMMAND ----------
-
-MERGE INTO IDENTIFIER(:catalog || '.' || :gold_schema || '.fact_quality_notification_task') AS tgt
-USING IDENTIFIER(:catalog || '.' || :gold_schema || '_stage.fact_quality_notification_task') AS src
+/* source:end */
+) AS src
 ON tgt.task_primary_key <=> src.task_primary_key AND tgt.src_client <=> src.src_client
+-- MATCHED (key exists in the table) and the row hash is different, or the row was soft-deleted: update the row
 WHEN MATCHED AND (tgt.row_hash <> src.row_hash OR tgt.is_deleted) THEN UPDATE SET
     tgt.notification_id = src.notification_id,
     tgt.task_line_no = src.task_line_no,
@@ -237,8 +261,11 @@ WHEN MATCHED AND (tgt.row_hash <> src.row_hash OR tgt.is_deleted) THEN UPDATE SE
     tgt.dw_batch_id = src.dw_batch_id,
     tgt.src_client = src.src_client,
     tgt.is_deleted = src.is_deleted
+-- MATCHED and the hash is the same: no clause, the row is left untouched (this is what makes reruns cheap)
+-- NOT MATCHED (new key): insert the row
 WHEN NOT MATCHED THEN INSERT (notification_id, task_line_no, task_primary_key, notification_type_code, material_plant_code, notification_completion_date, task_catalog_type_code, task_code_group, task_code, task_code_text, task_text, task_long_text_indicator, object_number, created_by, created_date, changed_by, changed_date, planned_start_date, planned_finish_date, completed_by, completed_date, person_responsible, task_count, row_hash, src_system, dw_insert_timestamp, dw_update_timestamp, dw_batch_id, src_client, is_deleted)
   VALUES (src.notification_id, src.task_line_no, src.task_primary_key, src.notification_type_code, src.material_plant_code, src.notification_completion_date, src.task_catalog_type_code, src.task_code_group, src.task_code, src.task_code_text, src.task_text, src.task_long_text_indicator, src.object_number, src.created_by, src.created_date, src.changed_by, src.changed_date, src.planned_start_date, src.planned_finish_date, src.completed_by, src.completed_date, src.person_responsible, src.task_count, src.row_hash, src.src_system, src.dw_insert_timestamp, src.dw_update_timestamp, src.dw_batch_id, src.src_client, src.is_deleted)
+-- NOT MATCHED BY SOURCE (in the table, no longer in Silver): soft delete, never a physical delete
 WHEN NOT MATCHED BY SOURCE AND :load_mode = 'full' AND NOT tgt.is_deleted  THEN UPDATE SET tgt.is_deleted = true, tgt.dw_update_timestamp = current_timestamp()
 
 -- COMMAND ----------
